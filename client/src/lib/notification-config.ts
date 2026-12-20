@@ -1,3 +1,4 @@
+import { chatDefaults, chatSecret, validateChatConfig } from '../../../shared/chat-notifications';
 import type { AlertMetaValue, NotificationChannelType } from '../types';
 
 export const STORED_SECRET_SENTINEL = '(stored)';
@@ -217,6 +218,7 @@ export function defaultWebhookConfig(): WebhookConfig {
 }
 
 export function defaultChannelConfig(type: NotificationChannelType): Record<string, AlertMetaValue> {
+  if (type === 'discord' || type === 'telegram') return chatDefaults(type);
   if (type === 'apprise') return defaultAppriseConfig() as unknown as Record<string, AlertMetaValue>;
   if (type === 'email') return defaultEmailConfig() as unknown as Record<string, AlertMetaValue>;
   if (type === 'gotify') return defaultGotifyConfig() as unknown as Record<string, AlertMetaValue>;
@@ -360,6 +362,9 @@ export function coerceWebhookConfig(config: unknown): WebhookConfig {
 }
 
 export function validateNotificationChannelConfig(type: NotificationChannelType, config: Record<string, AlertMetaValue>): string | null {
+  if (type === 'discord' || type === 'telegram') {
+    return validateChatConfig(type, config, config[chatSecret(type)] === STORED_SECRET_SENTINEL);
+  }
   if (type === 'email') {
     const email = coerceEmailConfig(config);
     if (!email.smtpHost.trim()) return 'SMTP host is required';

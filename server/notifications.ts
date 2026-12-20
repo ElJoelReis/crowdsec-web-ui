@@ -1,3 +1,4 @@
+import { chatSample } from '../shared/chat-notifications';
 import { isIP } from 'node:net';
 import type {
   AlertDecision,
@@ -33,6 +34,7 @@ import type { MqttPublishConfig } from './notifications/mqtt-client';
 import { lapiAvailabilityIncidentPrefix } from './notifications/incident-keys';
 import {
   getNotificationProvider,
+  getNotificationProviderTypes,
   type NotificationProviderPayload,
 } from './notifications/providers';
 import type { NotificationOutboundGuard } from './notifications/outbound-guard';
@@ -400,7 +402,7 @@ export function createNotificationService(options: NotificationServiceOptions): 
       }
       return sample(t('server.notifications.newEvent.alertTitle', name),
         t('server.notifications.newEvent.alertMessage', { id: '1', scenario: 'example/scenario', source: '192.0.2.1', target: 'ssh', createdAt: timestamp, description: t('server.notifications.ruleTest.sampleAlert') }),
-        { event_type: 'alert', alert_id: '1', scenario: 'example/scenario', source: '192.0.2.1', target: 'ssh', created_at: timestamp, message: t('server.notifications.ruleTest.sampleAlert') });
+        { event_type: 'alert', alert_id: '1', scenario: 'example/scenario', source: '192.0.2.1', target: 'ssh', machine: 'gateway-01', events_count: 12, created_at: timestamp, message: t('server.notifications.ruleTest.sampleAlert') });
     }
     if (rule.type === 'new-cve') {
       return sample(t('server.notifications.newCve.title', name),
@@ -410,7 +412,7 @@ export function createNotificationService(options: NotificationServiceOptions): 
     if (rule.type === 'ip-ban') {
       return sample(t('server.notifications.ipBan.title', name),
         t('server.notifications.ipBan.message', { value: '192.0.2.1', scenarioDetail: '', stopAtDetail: '' }),
-        { decision_id: '1', value: '192.0.2.1', type: 'ban', scenario: null, stop_at: null });
+        { decision_id: '1', ...chatSample(timestamp) });
     }
     if (rule.type === 'application-update') {
       return sample(t('server.notifications.applicationUpdate.title', name),
@@ -1041,6 +1043,7 @@ export function createNotificationService(options: NotificationServiceOptions): 
             alert_id: alertId,
             created_at: typeof decision.created_at === 'string' ? decision.created_at : null,
             stop_at: stopAt,
+            simulated: decision.simulated === true,
             filters: toMetaRecord(config.filters),
           },
         }, [String(decision.instance_id || 'default')]);
@@ -1333,6 +1336,7 @@ export function createNotificationService(options: NotificationServiceOptions): 
         app_name: getAppName(database),
       };
       await provider.send(channel, payload, {
+        t: getServerTranslator(database),
         fetchImpl: options.fetchImpl || outboundGuard.fetch,
         mqttPublishImpl,
         assertHostAllowed: outboundGuard.assertHostAllowed,
@@ -1571,7 +1575,8 @@ function extractCveIds(alert: AlertRecord): string[] {
 }
 
 function normalizeChannelType(value: unknown): NotificationChannelType {
-  if (value === 'apprise' || value === 'ntfy' || value === 'gotify' || value === 'email' || value === 'mqtt' || value === 'webhook') return value;
+  const type = getNotificationProviderTypes().find(type => type === value);
+  if (type) return type;
   throw new Error('Invalid notification channel type');
 }
 

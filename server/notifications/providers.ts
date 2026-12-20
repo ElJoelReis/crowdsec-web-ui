@@ -5,6 +5,8 @@ import type {
   NotificationRuleType,
   NotificationSeverity,
 } from '../../shared/contracts';
+import { chatProvider } from './chat';
+import type { Translator } from '../i18n';
 import { sendSmtpMail } from '../smtp';
 import type { SmtpTlsMode } from '../smtp';
 import { publishMqttNotification, type MqttPublishConfig } from './mqtt-client';
@@ -32,6 +34,7 @@ export interface NotificationProviderPayload {
 
 export interface NotificationProviderContext {
   fetchImpl: FetchLike;
+  t?: Translator;
   mqttPublishImpl?: (config: MqttPublishConfig, payload: string) => Promise<void>;
   assertHostAllowed: (host: string, label: string) => Promise<void>;
   assertUrlAllowed: (value: string, label: string) => Promise<void>;
@@ -616,6 +619,8 @@ function normalizeEmailTlsMode(value: unknown, legacySecure: unknown, legacyPort
 }
 
 const providers: Record<NotificationChannelType, NotificationProvider> = {
+  discord: chatProvider('discord', STORED_SECRET_SENTINEL),
+  telegram: chatProvider('telegram', STORED_SECRET_SENTINEL),
   apprise: {
     type: 'apprise',
     secretFields: ['appriseUrls', 'apprisePassword'],
