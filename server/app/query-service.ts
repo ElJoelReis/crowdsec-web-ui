@@ -33,6 +33,7 @@ import {
   getDashboardBucketKeyFromTimestamp,
 } from './dashboard-stats';
 import type {
+  AlertExportKey,
   AlertListFilters,
   DashboardAlertStatsRecord,
   DashboardDecisionStatsRecord,
@@ -809,13 +810,18 @@ async function buildSlimAlertList(
     })));
 }
 
-async function queryAlertDecisionSummaries(alertIds: Array<string | number>): Promise<Map<string, AlertDecisionSummary>> {
+async function queryAlertDecisionSummaries(
+  alertIds: Array<string | number>,
+  instanceId?: string,
+): Promise<Map<string, AlertDecisionSummary>> {
   const summaries = new Map<string, AlertDecisionSummary>();
   if (alertIds.length === 0) return summaries;
 
   const now = new Date().toISOString();
   const filterByAlertIds = alertIds.length <= 900;
-  const placeholders = filterByAlertIds ? alertIds.map(() => '?').join(', ') : '';
+  const where = createSqlWhere();
+  if (filterByAlertIds) where.add(`alert_id IN (${alertIds.map(() => '?').join(', ')})`, ...alertIds);
+  if (instanceId !== undefined) where.add('instance_id = ?', instanceId);
   const rows = await queryWorker.all<{
     alert_id: string | number;
     origin?: string | null;
@@ -827,9 +833,9 @@ async function queryAlertDecisionSummaries(alertIds: Array<string | number>): Pr
       SUM(CASE WHEN stop_at > ? THEN 1 ELSE 0 END) AS active_count,
       SUM(CASE WHEN stop_at <= ? THEN 1 ELSE 0 END) AS expired_count
     FROM decisions INDEXED BY idx_decisions_alert_summary
-    ${filterByAlertIds ? `WHERE alert_id IN (${placeholders})` : ''}
+    ${where.toSql()}
     GROUP BY alert_id, origin, simulated
-  `, filterByAlertIds ? [now, now, ...alertIds] : [now, now]);
+  `, [now, now, ...where.params]);
 
   const originsByAlertId = new Map<string, Set<string>>();
   for (const row of rows) {
@@ -911,7 +917,7 @@ async function queryPaginatedDecisions(
         pageIndex * pageRequest.pageSize,
         (pageIndex + 1) * pageRequest.pageSize,
       );
-      rows = await queryPromotedDecisionRowsByInternalIds(pageInternalIds, query.orderBy);
+      rows = await queryDecisionRowsByInternalIds(pageInternalIds, filters);
       counts = {
         total: window.total,
         unfilteredTotal: window.unfilteredTotal,
@@ -934,21 +940,7 @@ async function queryPaginatedDecisions(
       ]);
     }
 
-    const alertCoordinates = new Map<string, { latitude: number; longitude: number }>();
-    const decisions = rows.map((row) => {
-      const decision = decisionFromRow(row);
-      if (row.alert_kind) decision.kind = row.alert_kind;
-      if (row.alert_message) decision.message = row.alert_message;
-      decision.instance_name = instanceName(String(decision.instance_id || primaryInstance.id));
-      const latitude = normalizeDashboardCoordinate(row.latitude, -90, 90);
-      const longitude = normalizeDashboardCoordinate(row.longitude, -180, 180);
-      if (row.alert_id !== undefined && row.alert_id !== null && latitude !== undefined && longitude !== undefined) {
-        alertCoordinates.set(alertLocationKey(row.instance_id, row.alert_id), { latitude, longitude });
-      }
-      decision.is_duplicate = row.is_duplicate === 1;
-      return toDecisionListItem(decision, includeExpired);
-    });
-    const data = await enrichDecisionLocations(decisions, alertCoordinates);
+    const data = await buildDecisionListItems(rows, includeExpired);
 
     return {
       data,
@@ -973,19 +965,142 @@ async function queryPaginatedDecisions(
   }
 }
 
-async function queryPromotedDecisionRowsByInternalIds(internalIds: string[], orderBy: string): Promise<DecisionQueryRow[]> {
+async function buildDecisionListItems(rows: DecisionQueryRow[], includeExpired: boolean): Promise<DecisionListItem[]> {
+  const alertCoordinates = new Map<string, { latitude: number; longitude: number }>();
+  const decisions = rows.map((row) => {
+    const decision = decisionFromRow(row);
+    if (row.alert_kind) decision.kind = row.alert_kind;
+    if (row.alert_message) decision.message = row.alert_message;
+    decision.instance_name = instanceName(String(decision.instance_id || primaryInstance.id));
+    const latitude = normalizeDashboardCoordinate(row.latitude, -90, 90);
+    const longitude = normalizeDashboardCoordinate(row.longitude, -180, 180);
+    if (row.alert_id !== undefined && row.alert_id !== null && latitude !== undefined && longitude !== undefined) {
+      alertCoordinates.set(alertLocationKey(row.instance_id, row.alert_id), { latitude, longitude });
+    }
+    decision.is_duplicate = row.is_duplicate === 1;
+    return toDecisionListItem(decision, includeExpired);
+  });
+  return enrichDecisionLocations(decisions, alertCoordinates);
+}
+
+/**
+ * Every alert that matches list filters, newest first. An export reads them once and then loads
+ * the rows in batches, so a sync during the download cannot shift, repeat, or reorder rows; rows
+ * deleted meanwhile are left out.
+ *
+ * Alerts are named by instance and upstream ID, not by internal ID, so that what is read later
+ * can only ever be the same alert, whatever happened to the cache during a long download.
+ */
+async function queryAlertExportKeys(filters: AlertListFilters, searchAst: SearchNode | null): Promise<AlertExportKey[]> {
+  const { filteredWhere } = buildAlertListWhere(filters, searchAst);
+  const row = await queryWorker.get<{ keys: string | null }>(`
+    SELECT json_group_array(json_array(instance_id, upstream_id)) AS keys
+    FROM (
+      SELECT instance_id, upstream_id
+      FROM alerts
+      ${filteredWhere.toSql()}
+      ORDER BY created_at DESC, id DESC
+    )
+  `, filteredWhere.params, { label: 'alert export keys' });
+  return JSON.parse(row.keys || '[]') as AlertExportKey[];
+}
+
+/**
+ * One batch of an alert export: the list items and, for their nested data, the cached records.
+ * Only instances in the scope of `filters` are read, whatever the keys name.
+ */
+async function queryAlertExportBatch(
+  keys: AlertExportKey[],
+  filters: AlertListFilters,
+): Promise<Array<{ item: SlimAlert; record: AlertRecord }>> {
+  const upstreamIdsByInstance = new Map<string, string[]>(
+    scopedInstanceIds(filters.scopeInstanceIds).map((instanceId) => [instanceId, []]),
+  );
+  for (const [instanceId, upstreamId] of keys) upstreamIdsByInstance.get(instanceId)?.push(upstreamId);
+
+  // A history sync writes while requests read, so the decisions, which are found by internal ID,
+  // are limited to the alert's instance too.
+  const summaries = new Map<string, AlertDecisionSummary>();
+  const rows = (await Promise.all([...upstreamIdsByInstance].map(async ([instanceId, upstreamIds]) => {
+    if (upstreamIds.length === 0) return [];
+    const instanceRows = await queryWorker.all<NormalizedAlertRow>(`
+      SELECT ${ALERT_RECORD_COLUMNS}
+      FROM alerts
+      WHERE instance_id = ? AND upstream_id IN (${upstreamIds.map(() => '?').join(',')})
+    `, [instanceId, ...upstreamIds], { label: 'alert export rows' });
+    const internalIds = instanceRows.map((row) => row.internal_id).filter((id): id is string | number => id !== undefined);
+    for (const [id, summary] of await queryAlertDecisionSummaries(internalIds, instanceId)) summaries.set(id, summary);
+    return instanceRows;
+  }))).flat();
+  const order = new Map(keys.map(([instanceId, upstreamId], index) => [alertLocationKey(instanceId, upstreamId), index]));
+  const position = (row: NormalizedAlertRow) => order.get(alertLocationKey(row.instance_id, row.id)) ?? Number.MAX_SAFE_INTEGER;
+  rows.sort((left, right) => position(left) - position(right));
+
+  const recordKey = (alert: { instance_id?: string; id: string | number }) => alertLocationKey(alert.instance_id, alert.id);
+  const records = new Map(rows.map((row) => {
+    const record: AlertRecord = alertFromRow(row);
+    return [recordKey(record), record];
+  }));
+  return (await buildSlimAlertList(rows, summaries)).map((item) => ({ item, record: records.get(recordKey(item))! }));
+}
+
+/**
+ * The internal IDs of every decision that matches list filters, in list order, with the duplicates
+ * and expired decisions the list would show.
+ */
+async function queryDecisionExportIds(
+  filters: DecisionListFilters,
+  searchAst: SearchNode | null,
+  includeExpired: boolean,
+): Promise<string[]> {
+  const now = new Date().toISOString();
+  const query = buildDecisionListQuery(filters, searchAst, includeExpired, now);
+  const row = await queryWorker.get<{ ids: string | null }>(`
+    ${query.cteSql}
+    SELECT json_group_array(id) AS ids
+    FROM (
+      SELECT decisions.id AS id
+      FROM ${query.fromSql}
+      ${query.outerWhereSql}
+      ORDER BY ${query.orderBy}
+    )
+  `, query.params, { label: 'decision export IDs' });
+  return (JSON.parse(row.ids || '[]') as Array<string | number>).map(String);
+}
+
+/**
+ * One batch of a decision export. `filters` tell whether duplicates can be among the IDs, and
+ * limit the batch to the instances in their scope.
+ */
+async function queryDecisionExportBatch(
+  internalIds: string[],
+  filters: DecisionListFilters,
+): Promise<DecisionListItem[]> {
+  // Without duplicates every row is the one its group is listed as, whatever its stored flag says.
+  const rows = await queryDecisionRowsByInternalIds(internalIds, filters);
+  return buildDecisionListItems(rows, true);
+}
+
+async function queryDecisionRowsByInternalIds(
+  internalIds: string[],
+  filters: DecisionListFilters,
+): Promise<DecisionQueryRow[]> {
   if (internalIds.length === 0) return [];
-  const placeholders = internalIds.map(() => '?').join(',');
+  const where = createSqlWhere();
+  where.add(`decisions.id IN (${internalIds.map(() => '?').join(',')})`, ...internalIds);
+  // The unary `+` keeps SQLite on the primary key instead of an instance index.
+  addInstanceScope(where, filters.instanceId, filters.scopeInstanceIds, '+decisions.instance_id');
+  const isDuplicateSql = filters.showDuplicates ? '(is_duplicate = 1)' : '0';
   return queryWorker.all<DecisionQueryRow>(`
-    SELECT ${DECISION_RECORD_COLUMNS}, 0 AS is_duplicate,
+    SELECT ${DECISION_RECORD_COLUMNS}, ${isDuplicateSql} AS is_duplicate,
       (SELECT kind FROM alerts WHERE alerts.id = decisions.alert_id) AS alert_kind,
       (SELECT message FROM alerts WHERE alerts.id = decisions.alert_id) AS alert_message,
       (SELECT latitude FROM alerts WHERE alerts.id = decisions.alert_id) AS latitude,
       (SELECT longitude FROM alerts WHERE alerts.id = decisions.alert_id) AS longitude
     FROM decisions AS decisions
-    WHERE decisions.id IN (${placeholders})
-    ORDER BY ${orderBy}
-  `, internalIds);
+    ${where.toSql()}
+    ORDER BY ${decisionListOrderBy(filters)}
+  `, where.params);
 }
 
 async function queryDynamicDecisionPageWindow(
@@ -1120,6 +1235,12 @@ function trimDecisionListCaches(): void {
   }
 }
 
+function decisionListOrderBy(filters: DecisionListFilters): string {
+  return filters.expiresWithinMs
+    ? 'decisions.stop_at ASC, decisions.id DESC'
+    : 'decisions.created_at DESC, decisions.id DESC';
+}
+
 function buildDecisionListQuery(
   filters: DecisionListFilters,
   searchAst: SearchNode | null,
@@ -1152,9 +1273,7 @@ function buildDecisionListQuery(
   const dynamicDedup = !filters.showDuplicates
     && decisionFiltersCanSplitDuplicateGroup(filters, searchAst, includeExpired);
   const filteredWhere = baseWhere.clone();
-  const orderBy = filters.expiresWithinMs
-    ? 'decisions.stop_at ASC, decisions.id DESC'
-    : 'decisions.created_at DESC, decisions.id DESC';
+  const orderBy = decisionListOrderBy(filters);
   if (filters.expiresWithinMs) {
     filteredWhere.add('stop_at <= ? AND julianday(stop_at) IS NOT NULL', new Date(Date.parse(now) + filters.expiresWithinMs).toISOString());
   }
@@ -3813,6 +3932,10 @@ function normalizeAlertDetail(input: unknown, alertId: string): AlertRecord | nu
     queryPaginatedAlerts,
     queryAlertSessions,
     queryPaginatedDecisions,
+    queryAlertExportKeys,
+    queryAlertExportBatch,
+    queryDecisionExportIds,
+    queryDecisionExportBatch,
     queryAlertFacet,
     queryDecisionFacet,
     enrichAlertLocations,
