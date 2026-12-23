@@ -7,6 +7,7 @@ import type {
 } from '../../shared/contracts';
 import type { SearchParseError } from '../../shared/search';
 import { matchesIpSearchValue } from '../../shared/search';
+import { getDecisionExpiryWindow, parseDurationMs } from '../../shared/duration';
 import { getDateTimeKey } from '../utils/date-time';
 import type {
   AlertListFilters,
@@ -150,6 +151,7 @@ export function getDecisionListFilters(context: HonoContext, timeZone: string | 
 
 export function getDecisionListFiltersFromValues(readValue: (key: string) => string | undefined, timeZone: string | null): DecisionListFilters {
   const alertIds = [...new Set((readValue('alert_id') || '').split(',').map((id) => id.trim()).filter(Boolean))];
+  const expiresWithin = getDecisionExpiryWindow(readValue('expires_within'));
   return {
     instanceId: readValue('instance') || 'all',
     q: readValue('q') || '',
@@ -163,6 +165,7 @@ export function getDecisionListFiltersFromValues(readValue: (key: string) => str
     dateEnd: readValue('dateEnd') || '',
     simulation: readValue('simulation') || 'all',
     showDuplicates: readValue('hide_duplicates') === 'false' || alertIds.length > 0,
+    expiresWithinMs: expiresWithin ? parseDurationMs(expiresWithin) ?? undefined : undefined,
     timezoneOffsetMinutes: parseTimezoneOffsetValue(readValue('tz_offset')),
     timeZone: getEffectiveRequestTimeZoneValue(readValue('browser_tz'), timeZone),
   };

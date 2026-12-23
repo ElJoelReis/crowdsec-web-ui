@@ -884,7 +884,8 @@ async function queryPaginatedDecisions(
   try {
     const now = new Date().toISOString();
     const query = buildDecisionListQuery(filters, searchAst, includeExpired, now);
-    const countCacheKey = includeExpired
+    // A row can enter a rolling window before any current match expires.
+    const countCacheKey = includeExpired || filters.expiresWithinMs
       ? null
       : JSON.stringify({
         filters,
@@ -906,7 +907,7 @@ async function queryPaginatedDecisions(
         pageIndex * pageRequest.pageSize,
         (pageIndex + 1) * pageRequest.pageSize,
       );
-      rows = await queryPromotedDecisionRowsByInternalIds(pageInternalIds);
+      rows = await queryPromotedDecisionRowsByInternalIds(pageInternalIds, query.orderBy);
       counts = {
         total: window.total,
         unfilteredTotal: window.unfilteredTotal,
@@ -923,7 +924,7 @@ async function queryPaginatedDecisions(
             (SELECT longitude FROM alerts WHERE alerts.id = decisions.alert_id) AS longitude
           FROM ${query.fromSql}
           ${query.outerWhereSql}
-          ORDER BY decisions.created_at DESC, decisions.id DESC
+          ORDER BY ${query.orderBy}
           LIMIT ? OFFSET ?
         `, [...query.params, pageRequest.pageSize, offset]),
       ]);
@@ -968,7 +969,7 @@ async function queryPaginatedDecisions(
   }
 }
 
-async function queryPromotedDecisionRowsByInternalIds(internalIds: string[]): Promise<DecisionQueryRow[]> {
+async function queryPromotedDecisionRowsByInternalIds(internalIds: string[], orderBy: string): Promise<DecisionQueryRow[]> {
   if (internalIds.length === 0) return [];
   const placeholders = internalIds.map(() => '?').join(',');
   return queryWorker.all<DecisionQueryRow>(`
@@ -979,7 +980,7 @@ async function queryPromotedDecisionRowsByInternalIds(internalIds: string[]): Pr
       (SELECT longitude FROM alerts WHERE alerts.id = decisions.alert_id) AS longitude
     FROM decisions AS decisions
     WHERE decisions.id IN (${placeholders})
-    ORDER BY decisions.created_at DESC, decisions.id DESC
+    ORDER BY ${orderBy}
   `, internalIds);
 }
 
@@ -1030,8 +1031,8 @@ async function queryDynamicDecisionPageWindow(
           SELECT json_group_array(id)
           FROM (
             SELECT id
-            FROM filtered_decisions
-            ORDER BY created_at DESC, id DESC
+            FROM filtered_decisions AS decisions
+            ORDER BY ${query.orderBy}
             LIMIT ? OFFSET ?
           )
         ), '[]') AS internal_ids_json
@@ -1125,13 +1126,14 @@ function buildDecisionListQuery(
   fromSql: string;
   countFromSql: string;
   outerWhereSql: string;
+  orderBy: string;
   params: unknown[];
   dynamicDedup: boolean;
 } {
   const since = new Date(Date.now() - config.lookbackMs).toISOString();
   const baseWhere = createSqlWhere();
   addInstanceScope(baseWhere, filters.instanceId, filters.scopeInstanceIds);
-  if (includeExpired) {
+  if (includeExpired && !filters.expiresWithinMs) {
     baseWhere.add('(created_at >= ? OR stop_at > ?)', since, now);
   } else {
     baseWhere.add('stop_at > ?', now);
@@ -1143,6 +1145,12 @@ function buildDecisionListQuery(
   const dynamicDedup = !filters.showDuplicates
     && decisionFiltersCanSplitDuplicateGroup(filters, searchAst, includeExpired);
   const filteredWhere = baseWhere.clone();
+  const orderBy = filters.expiresWithinMs
+    ? 'decisions.stop_at ASC, decisions.id DESC'
+    : 'decisions.created_at DESC, decisions.id DESC';
+  if (filters.expiresWithinMs) {
+    filteredWhere.add('stop_at <= ? AND julianday(stop_at) IS NOT NULL', new Date(Date.parse(now) + filters.expiresWithinMs).toISOString());
+  }
   const pageIndex = getDecisionPageIndexHint(filters, searchAst);
   if (dynamicDedup && !includeExpired && pageIndex === 'INDEXED BY idx_decisions_duplicate_filters') {
     // Both flag values must participate in ranking. Listing them lets SQLite
@@ -1166,6 +1174,7 @@ function buildDecisionListQuery(
         ? 'decisions AS decisions'
         : 'decisions AS decisions INDEXED BY idx_decisions_duplicate_filters',
       outerWhereSql: filteredWhere.toSql(),
+      orderBy,
       params: filteredWhere.params,
       dynamicDedup: false,
     };
@@ -1217,6 +1226,7 @@ function buildDecisionListQuery(
       INNER JOIN decisions AS decisions ON decisions.id = ranked_decisions.ranked_id
     `.trim(),
     outerWhereSql: 'WHERE ranked_decisions.filtered_duplicate_rank = 1',
+    orderBy,
     params: [now, ...filteredWhere.params],
     dynamicDedup: true,
   };
@@ -1229,6 +1239,7 @@ function decisionFiltersCanSplitDuplicateGroup(
 ): boolean {
   return Boolean(
     decisionSearchCanSplitDuplicateGroup(searchAst, includeExpired)
+    || filters.expiresWithinMs
     || filters.alertIds.length > 0
     || filters.country
     || filters.scenario
@@ -1638,11 +1649,11 @@ async function queryDecisionFacet(
   const effectiveFilters = withoutDecisionFacetFilter(filters, request.field);
   const prunedSearchAst = removeSearchField(searchAst, request.field);
   const effectiveIncludeExpired = includeExpired || request.field === 'status';
-  const cacheKey = facetCacheKey('decisions', request, effectiveFilters, prunedSearchAst, {
+  const cacheKey = effectiveFilters.expiresWithinMs ? null : facetCacheKey('decisions', request, effectiveFilters, prunedSearchAst, {
     includeExpired: effectiveIncludeExpired,
     timeBucket: Math.floor(Date.now() / 60_000),
   });
-  const cached = getCachedFacetResponse(cacheKey);
+  const cached = cacheKey && getCachedFacetResponse(cacheKey);
   if (cached) return cached;
 
   const now = new Date().toISOString();
@@ -1719,7 +1730,7 @@ async function queryDecisionFacet(
         params: decisionQuery.params,
       },
     );
-    setCachedFacetResponse(cacheKey, response);
+    if (cacheKey) setCachedFacetResponse(cacheKey, response);
     return response;
   }
 
@@ -1760,7 +1771,7 @@ async function queryDecisionFacet(
     },
     labelDefinition || undefined,
   );
-  setCachedFacetResponse(cacheKey, response);
+  if (cacheKey) setCachedFacetResponse(cacheKey, response);
   return response;
 }
 
