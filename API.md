@@ -474,7 +474,14 @@ Channel create/update body:
 }
 ```
 
-Supported channel types: `apprise`, `ntfy`, `gotify`, `email`, `mqtt`, `webhook`.
+Supported channel types: `apprise`, `discord`, `ntfy`, `gotify`, `email`, `mqtt`, `telegram`, `webhook`.
+
+The [Discord and Telegram destinations](CONFIGURATION.md#discord-and-telegram) use the following `config` fields.
+
+- `telegram` requires `telegramBotToken` and `chatId`. Set `messageThreadId` to target a forum topic. Use strings for both IDs.
+- `discord` requires `discordWebhookUrl`. Optional strings include `username`, `avatarUrl`, `author`, `footer`, `dashboardUrl`, `mentionsInfo`, `mentionsWarning` and `mentionsCritical`. The optional `hiddenFields` array accepts `source`, `scenario`, `machine`, `events_count`, `value`, `type`, `country` and `stop_at`.
+
+Responses replace the bot token and webhook URL with `(stored)`. Send that value back on update to retain the credential.
 
 Rule create/update body:
 

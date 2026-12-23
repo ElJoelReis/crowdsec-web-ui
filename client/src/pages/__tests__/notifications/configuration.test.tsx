@@ -210,6 +210,52 @@ describe('Notifications page configuration', () => {
     expect(screen.getByLabelText('Priority')).toHaveValue('9');
   });
 
+  test('validates Telegram and submits a bot, chat and optional topic', async () => {
+    const user = userEvent.setup();
+    render(<Notifications />);
+    await user.click(await screen.findByRole('button', { name: /add destination/i }));
+    await user.selectOptions(screen.getByLabelText('Type'), 'telegram');
+    await user.type(screen.getByLabelText('Name'), 'Ops');
+    await user.type(screen.getByLabelText('Telegram bot token'), '123:fake-token');
+    await user.click(screen.getByRole('button', { name: /save destination/i }));
+    expect(await screen.findByText('Invalid Telegram chat ID')).toBeInTheDocument();
+    expect(createNotificationChannel).not.toHaveBeenCalled();
+    await user.type(screen.getByLabelText('Chat ID or @channel'), '-100234');
+    await user.type(screen.getByLabelText('Topic ID (optional)'), '12');
+    await user.click(screen.getByRole('button', { name: /save destination/i }));
+    await waitFor(() => expect(createNotificationChannel).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'telegram', config: { telegramBotToken: '123:fake-token', chatId: '-100234', messageThreadId: '12' },
+    })));
+  });
+
+  test('previews Discord field changes locally and saves explicit mentions only', async () => {
+    const user = userEvent.setup();
+    render(<Notifications />);
+    await user.click(await screen.findByRole('button', { name: /add destination/i }));
+    await user.selectOptions(screen.getByLabelText('Type'), 'discord');
+    const webhook = screen.getByLabelText('Discord webhook URL');
+    expect(webhook).toHaveAttribute('type', 'password');
+    await user.type(webhook, 'https://discord.com/api/webhooks/123/fake');
+    await user.click(screen.getByRole('button', { name: 'Generate name' }));
+    expect(screen.getByLabelText('Name')).toHaveValue('Discord alerts');
+    await user.click(screen.getByText('Preview · Discord'));
+    expect(screen.getByText('192.0.2.1')).toBeVisible();
+    await user.click(screen.getByText('Appearance and visible fields'));
+    await user.click(screen.getByRole('checkbox', { name: 'Value' }));
+    expect(screen.queryByText('192.0.2.1')).not.toBeInTheDocument();
+    expect(screen.queryByText(/AbuseIPDB/)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText('Footer'), 'Security team');
+    expect(screen.getByText('Security team')).toBeInTheDocument();
+    await user.click(screen.getByText('Mentions by severity'));
+    await user.type(screen.getByLabelText('Critical'), '@here');
+    await user.click(screen.getByRole('button', { name: /save destination/i }));
+    await waitFor(() => expect(createNotificationChannel).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'discord', config: expect.objectContaining({
+        hiddenFields: ['value'], mentionsInfo: '', mentionsWarning: '', mentionsCritical: '@here', footer: 'Security team',
+      }),
+    })));
+  });
+
   test('submits Apprise settings for key and stateless URL modes', async () => {
     const user = userEvent.setup();
     render(<Notifications />);

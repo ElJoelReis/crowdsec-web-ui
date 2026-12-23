@@ -753,11 +753,21 @@ Destinations are independently enabled and reusable across rules. **Send Test** 
 | Destination | Settings |
 | --- | --- |
 | Apprise | Apprise API URL, then either a configuration key with optional tags (`POST /notify/{key}`, URLs stay on the Apprise server) or notification URLs sent with each request (`POST /notify`, stored encrypted). Optional basic auth for a reverse proxy, title prefix, and notification type (`auto`, `info`, `success`, `warning`, `failure`). Auto type maps `info` to `info`, `warning` to `warning`, and `critical` to `failure`. Use it to reach any [Apprise-supported service](https://github.com/caronc/apprise/wiki) such as Matrix, Discord, Slack, Telegram, or Pushover. |
+| Discord | Incoming webhook URL for a text channel. Preview the embed locally and optionally set the username, avatar, author, footer, dashboard link, displayed fields and mentions by severity. |
 | Email | SMTP host/port/security (`Plain SMTP`, `STARTTLS`, `SMTPS / Implicit TLS`), optional user/password, from address, comma-separated recipients, importance (`auto`, `normal`, `important`), and optional insecure TLS for trusted self-signed SMTP endpoints. Auto importance maps `info` to `normal` and `warning`/`critical` to `important`. The `EHLO` name comes from [`server.hostname`](#server-storage-ui-and-updates). |
 | Gotify | Gotify URL, app token, and priority (`auto` or explicit integer). Auto priority maps `info` to `5`, `warning` to `7`, and `critical` to `10`. |
 | ntfy | Server URL, topic, optional access token, and priority (`auto`, `min`, `low`, `default`, `high`, `urgent`). Auto priority maps `info` to `default`, `warning` to `high`, and `critical` to `urgent`. |
 | MQTT | Generic publish-only output with broker URL, optional username/password/client ID, QoS `0` or `1`, keepalive, connect timeout, topic, and retain flag. It does not include Home Assistant discovery, entity sync, or command handling. |
+| Telegram | Bot token, numeric chat ID or public `@channel` name, and optional forum topic ID. Sends plain text with link previews disabled. |
 | Webhook | Custom HTTP delivery with method (`POST`, `PUT`, `PATCH`), URL, optional query parameters/headers, auth (none, bearer token, or basic auth), body mode (`JSON`, `Text`, `Form`), timeout, retries, retry delay, and optional insecure TLS for trusted self-signed HTTPS endpoints. |
+
+#### Discord and Telegram
+
+For **Discord**, paste the channel's [incoming webhook URL](https://docs.discord.com/developers/resources/webhook#execute-webhook) into a Discord destination. Use the optional HTTPS dashboard URL to link the embed title to your installation. IP and CVE links open external investigation services. Leave mention fields blank to disable them. Each severity accepts comma-separated `@here`, `@everyone`, user IDs such as `<@123456789>` and role IDs such as `<@&123456789>`. Tests suppress all mentions.
+
+For **Telegram**, create a bot with [@BotFather](https://t.me/BotFather). Start a conversation with the bot or add it to the target group or channel with permission to post. Enter the bot token and chat ID, keeping the minus sign for negative IDs. To target a specific forum topic, enter its numeric `message_thread_id`. Delivery uses [sendMessage](https://core.telegram.org/bots/api#sendmessage).
+
+Save the destination, send a test, then assign it to a rule. The Discord webhook URL and Telegram bot token are encrypted and masked. Both destinations reject redirects. On HTTP 429 the app retries once after the requested delay if it is at most ten seconds. Longer or missing delays produce a failed delivery.
 
 #### Payloads and security
 
@@ -767,4 +777,4 @@ Destinations are independently enabled and reusable across rules. **Send Test** 
 - Destination secrets are masked and encrypted by `notifications.secretKey`, or an auto-generated key stored in `state.db`.
 - `notifications.allowPrivateAddresses: false` blocks private, loopback, and link-local destinations; default: `true`. Hostnames are checked when the connection is made, so a DNS change cannot point a destination at a blocked address. IPv4 addresses embedded in IPv6 forms (for example `::ffff:7f00:1`) are blocked like their IPv4 equivalents.
 - Apprise, Gotify, and ntfy follow only same-origin `307`/`308` redirects, and each redirect target is checked again.
-- Telegram is not supported natively; use Apprise to reach it. Home Assistant discovery/state and inbound MQTT commands are not supported.
+- Home Assistant discovery/state and inbound MQTT commands are not supported.

@@ -1,3 +1,4 @@
+import { chatSample, chatStatus, discordFieldKeys, discordFields, mentionKeys, severityKeys } from '../../../shared/chat-notifications';
 import { SummaryGrid, SummaryItem } from '../components/ui/SummaryGrid';
 import { type Dispatch, type ReactNode, type SetStateAction, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -130,12 +131,6 @@ const RULE_TYPE_LABEL_KEYS: Record<NotificationRuleType, string> = {
   'application-update': 'pages.notifications.ruleTypes.applicationUpdate',
   'crowdsec-update': 'pages.notifications.ruleTypes.crowdsecUpdate',
   'lapi-availability': 'pages.notifications.ruleTypes.lapiAvailability',
-};
-
-const SEVERITY_LABEL_KEYS: Record<NotificationSeverity, string> = {
-  info: 'pages.notifications.severityInfo',
-  warning: 'pages.notifications.severityWarning',
-  critical: 'pages.notifications.severityCritical',
 };
 
 const DELIVERY_STATUS_LABEL_KEYS: Record<NotificationDeliveryStatus, string> = {
@@ -319,7 +314,7 @@ function translateRuleType(type: NotificationRuleType, t: (key: string) => strin
 }
 
 function translateSeverity(severity: NotificationSeverity, t: (key: string) => string): string {
-  return t(SEVERITY_LABEL_KEYS[severity]);
+  return t(severityKeys[severity]);
 }
 
 function translateDeliveryStatus(status: NotificationDeliveryStatus, t: (key: string) => string): string {
@@ -1697,6 +1692,8 @@ function ChannelModal({
             >
               <option value="ntfy">ntfy</option>
               <option value="apprise">Apprise</option>
+              <option value="discord">Discord</option>
+              <option value="telegram">Telegram</option>
               <option value="gotify">Gotify</option>
               <option value="email">Email</option>
               <option value="mqtt">MQTT</option>
@@ -1989,6 +1986,96 @@ function updateChannelConfig<T>(
   }));
 }
 
+function ChatChannelFields({ form, onSetForm }: {
+  form: ChannelFormState;
+  onSetForm: Dispatch<SetStateAction<ChannelFormState>>;
+}) {
+  const { t } = useI18n();
+  const { appName } = useBranding();
+  const [sampleTime] = useState(() => new Date().toISOString());
+  const value = (key: string) => String(form.config[key] ?? '');
+  const set = (key: string, next: AlertMetaValue) => onSetForm(current => ({
+    ...current, config: { ...current.config, [key]: next },
+  }));
+  const input = (key: string, label: string, placeholder?: string) => (
+    <LabeledInput key={key} label={label} value={value(key)} placeholder={placeholder} onChange={next => set(key, next)} />
+  );
+
+  if (form.type === 'telegram') {
+    return (
+      <div className="grid gap-4 rounded-xl border border-gray-200 p-4 md:grid-cols-2 dark:border-gray-700">
+        <div className="md:col-span-2">
+          <SecretInput label={t('pages.notifications.telegramBotToken')} value={value('telegramBotToken')} onChange={next => set('telegramBotToken', next)} />
+        </div>
+        {input('chatId', t('pages.notifications.telegramChatId'), '-1001234567890 / @channel')}
+        {input('messageThreadId', t('pages.notifications.telegramTopic'), '42')}
+      </div>
+    );
+  }
+
+  const hidden = Array.isArray(form.config.hiddenFields) ? form.config.hiddenFields : [];
+  const sample = { ...chatSample(sampleTime), kind: 'test' };
+  const status = chatStatus('info', sample, t);
+  return (
+    <div className="space-y-4 rounded-xl border border-gray-200 p-4 text-sm dark:border-gray-700">
+      <div className="grid">
+        <SecretInput label={t('pages.notifications.discordWebhook')} value={value('discordWebhookUrl')} onChange={next => set('discordWebhookUrl', next)} />
+      </div>
+      <details>
+        <summary className="cursor-pointer font-medium">{t('pages.notifications.discordAppearance')}</summary>
+        <div className="my-4 grid gap-4 md:grid-cols-2">
+          {input('username', t('pages.notifications.username'))}
+          {input('avatarUrl', t('pages.notifications.discordAvatar'), 'https://…')}
+          {input('author', t('pages.notifications.discordAuthor'))}
+          {input('footer', t('pages.notifications.discordFooter'), appName)}
+          {input('dashboardUrl', t('pages.notifications.discordDashboard'), 'https://…')}
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-4">
+          {discordFields.map(field => (
+            <label key={field} className="flex items-center gap-2">
+              <input type="checkbox" checked={!hidden.includes(field)}
+                onChange={event => set('hiddenFields', event.target.checked ? hidden.filter(key => key !== field) : [...hidden, field])} />
+              {t(discordFieldKeys[field])}
+            </label>
+          ))}
+        </div>
+      </details>
+      <details>
+        <summary className="cursor-pointer font-medium">{t('pages.notifications.discordMentions')}</summary>
+        <p className="my-3 text-gray-600 dark:text-gray-400">{t('pages.notifications.discordMentionsHelp')}</p>
+        <div className="grid gap-4 md:grid-cols-3">
+          {(['info', 'warning', 'critical'] as const).map(level =>
+            input(mentionKeys[level], translateSeverity(level, t), '@here, <@123>, <@&456>'))}
+        </div>
+      </details>
+      <details className="space-y-3 border-t border-gray-200 pt-4 dark:border-gray-700">
+        <summary className="cursor-pointer font-medium">{t('pages.settings.themePreviewTitle')} · Discord</summary>
+        <div className="space-y-2 rounded-lg bg-gray-100 p-3 break-words dark:bg-gray-900">
+          <strong className="block">{value('username') || appName}</strong>
+          <div className="max-w-xl space-y-3 rounded-md border-s-4 bg-white p-3 dark:bg-gray-800"
+            style={{ borderColor: `#${status.color.toString(16).padStart(6, '0')}` }}>
+            {value('author') && <div className="font-medium">{value('author')}</div>}
+            <div className={value('dashboardUrl') ? 'font-semibold text-primary-600 dark:text-primary-300' : 'font-semibold'}>
+              {status.label} · {t('pages.notifications.ruleTypes.ipBan')}
+            </div>
+            <p>{t('server.notifications.test.message', { appName, timestamp: new Date(sampleTime).toLocaleString() })}</p>
+            <dl className="grid gap-3 sm:grid-cols-3">
+              <div><dt className="font-semibold">{t('tableColumns.instance')}</dt><dd>{sample.instance_name}</dd></div>
+              {discordFields.map(field => {
+                if (hidden.includes(field) || !(field in sample)) return null;
+                const text = field === 'stop_at' ? new Date(sample.stop_at).toLocaleString() : sample[field as keyof typeof sample];
+                return <div key={field}><dt className="font-semibold">{t(discordFieldKeys[field])}</dt><dd>{text}</dd></div>;
+              })}
+            </dl>
+            {!hidden.includes('value') && <div className="text-primary-600 dark:text-primary-300">CrowdSec Intelligence · AbuseIPDB · VirusTotal</div>}
+            <div className="text-xs text-gray-600 dark:text-gray-400">{value('footer') || appName}</div>
+          </div>
+        </div>
+      </details>
+    </div>
+  );
+}
+
 function ChannelConfigFields({
   form,
   onSetForm,
@@ -1996,6 +2083,9 @@ function ChannelConfigFields({
   form: ChannelFormState;
   onSetForm: Dispatch<SetStateAction<ChannelFormState>>;
 }) {
+  if (form.type === 'discord' || form.type === 'telegram') {
+    return <ChatChannelFields form={form} onSetForm={onSetForm} />;
+  }
   if (form.type === 'email') {
     const email = coerceEmailConfig(form.config);
     return <EmailChannelFields config={email} onSetForm={onSetForm} />;
